@@ -9,7 +9,7 @@ A manually launched macOS menu bar app for Facebook Messages. It uses AppKit and
 open 'build/Messenger Menu.app'
 ```
 
-Click the speech bubble in the menu bar to open Facebook Messages. Sign in directly on Facebook’s page if prompted. Click away to close the panel. Messenger stays loaded while the app runs, so opening the panel again returns to the same conversation and draft.
+Click the speech bubble in the menu bar to open Facebook Messages. Sign in directly on Facebook’s page if prompted. Click away to close the panel. Messenger stays loaded while the app runs, so reopening shows your current conversation and draft. Click **Refresh** in the top-right corner to reload the current conversation. Finish any unsent reply or attachment before refreshing.
 
 A blue dot means Messenger reports unread chats. Right-click the speech bubble for **Reload Messages** and **Quit Messenger Menu**.
 

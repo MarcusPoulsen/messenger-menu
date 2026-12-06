@@ -13,11 +13,19 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
     private let popover = NSPopover()
     private let unreadDot = UnreadDot()
     private lazy var webView = makeWebView()
+    private lazy var reloadButton: NSButton = {
+        let button = NSButton(title: "Reload Messages", target: self, action: #selector(reloadMessages))
+        button.isHidden = true
+        return button
+    }()
     private var titleObservation: NSKeyValueObservation?
     private var urlObservation: NSKeyValueObservation?
+    private var webContentAvailable = false
+    private var nextAutomaticReload = ContinuousClock.now
+    private var pendingReload: Task<Void, Never>?
     private let loginCheck = CommandLine.arguments.contains("--check-login")
     private let showOnLaunch = CommandLine.arguments.contains("--show")
-    private let logger = Logger(subsystem: "local.messenger-menu", category: "LoginCheck")
+    private let logger = Logger(subsystem: "local.messenger-menu", category: "WebView")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = statusItem.button else { return }
@@ -30,7 +38,29 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
         installEditMenu()
 
         let content = NSViewController()
-        content.view = webView
+        let panel = NSView(frame: webView.frame)
+        let refresh = NSButton(title: "Refresh", target: self, action: #selector(reloadMessages))
+        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        refresh.imagePosition = .imageLeading
+        refresh.bezelStyle = .accessoryBarAction
+        refresh.toolTip = "Refresh the current conversation"
+        refresh.translatesAutoresizingMaskIntoConstraints = false
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(refresh)
+        panel.addSubview(webView)
+        reloadButton.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(reloadButton)
+        NSLayoutConstraint.activate([
+            refresh.topAnchor.constraint(equalTo: panel.topAnchor, constant: 5),
+            refresh.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -10),
+            webView.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 5),
+            webView.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
+            reloadButton.centerXAnchor.constraint(equalTo: panel.centerXAnchor),
+            reloadButton.centerYAnchor.constraint(equalTo: panel.centerYAnchor)
+        ])
+        content.view = panel
         popover.behavior = .transient
         popover.contentViewController = content
 
@@ -74,7 +104,7 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
     }
 
     private func updateUnreadDot() {
-        let hasUnread = isMessages(webView.url) && (webView.title ?? "")
+        let hasUnread = webContentAvailable && isMessages(webView.url) && (webView.title ?? "")
             .range(of: #"^\(0*[1-9][0-9]*\)\s*Messenger\b"#, options: [.regularExpression, .caseInsensitive]) != nil
         unreadDot.isHidden = !hasUnread
         let label = hasUnread ? "Messenger, unread messages" : "Messenger"
@@ -119,7 +149,20 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
     }
 
     @objc private func reloadMessages() {
-        webView.load(URLRequest(url: messagesURL))
+        pendingReload?.cancel()
+        pendingReload = nil
+        nextAutomaticReload = .now
+        reloadButton.isHidden = true
+        webView.isHidden = false
+        webContentAvailable = false
+        updateUnreadDot()
+        if let currentURL = webView.url, isMessages(currentURL) {
+            if webView.reloadFromOrigin() == nil {
+                webView.load(URLRequest(url: currentURL))
+            }
+        } else {
+            webView.load(URLRequest(url: messagesURL))
+        }
     }
 
     private func togglePopover(relativeTo button: NSStatusBarButton) {
@@ -168,6 +211,8 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        webContentAvailable = true
+        updateUnreadDot()
         guard loginCheck else { return }
         Task { @MainActor in
             for _ in 0..<10 {
@@ -192,7 +237,28 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        webView.reload()
+        webContentAvailable = false
+        updateUnreadDot()
+        guard pendingReload == nil, reloadButton.isHidden else { return }
+        let now = ContinuousClock.now
+        guard now >= nextAutomaticReload else {
+            logger.error("Messenger's web process stopped again. Waiting for a manual reload.")
+            webView.isHidden = true
+            reloadButton.isHidden = false
+            return
+        }
+
+        nextAutomaticReload = now.advanced(by: .seconds(60))
+        logger.notice("Messenger's web process stopped. Retrying once.")
+        pendingReload = Task { [weak self, weak webView] in
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
+            guard let self, let webView else { return }
+            pendingReload = nil
+            if webView.reload() == nil {
+                webView.load(URLRequest(url: messagesURL))
+            }
+        }
     }
 
     private static let messagesLayout = #"""
@@ -206,6 +272,7 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
                 }
             `;
             document.head.append(style);
+
         }
         """#
 }
