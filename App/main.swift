@@ -1,0 +1,218 @@
+import AppKit
+import OSLog
+import WebKit
+
+private final class UnreadDot: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+    private let messagesURL = URL(string: "https://www.facebook.com/messages/")!
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let popover = NSPopover()
+    private let unreadDot = UnreadDot()
+    private lazy var webView = makeWebView()
+    private var titleObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
+    private let loginCheck = CommandLine.arguments.contains("--check-login")
+    private let showOnLaunch = CommandLine.arguments.contains("--show")
+    private let logger = Logger(subsystem: "local.messenger-menu", category: "LoginCheck")
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let button = statusItem.button else { return }
+        button.image = NSImage(systemSymbolName: "bubble.left", accessibilityDescription: "Messenger")
+        button.target = self
+        button.action = #selector(menuClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.toolTip = "Messenger"
+        installUnreadDot(on: button)
+        installEditMenu()
+
+        let content = NSViewController()
+        content.view = webView
+        popover.behavior = .transient
+        popover.contentViewController = content
+
+        titleObservation = webView.observe(\.title, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateUnreadDot() }
+        }
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateUnreadDot() }
+        }
+        webView.load(URLRequest(url: messagesURL))
+        if loginCheck || showOnLaunch { togglePopover(relativeTo: button) }
+    }
+
+    private func makeWebView() -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.preferences.inactiveSchedulingPolicy = .none
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.messagesLayout,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 940, height: 680), configuration: configuration)
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        return view
+    }
+
+    private func installUnreadDot(on button: NSStatusBarButton) {
+        unreadDot.translatesAutoresizingMaskIntoConstraints = false
+        unreadDot.wantsLayer = true
+        unreadDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        unreadDot.layer?.cornerRadius = 3
+        unreadDot.isHidden = true
+        button.addSubview(unreadDot)
+        NSLayoutConstraint.activate([
+            unreadDot.widthAnchor.constraint(equalToConstant: 6),
+            unreadDot.heightAnchor.constraint(equalToConstant: 6),
+            unreadDot.topAnchor.constraint(equalTo: button.topAnchor, constant: 3),
+            unreadDot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3)
+        ])
+    }
+
+    private func updateUnreadDot() {
+        let hasUnread = isMessages(webView.url) && (webView.title ?? "")
+            .range(of: #"^\(0*[1-9][0-9]*\)\s*Messenger\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        unreadDot.isHidden = !hasUnread
+        let label = hasUnread ? "Messenger, unread messages" : "Messenger"
+        statusItem.button?.toolTip = label
+        statusItem.button?.setAccessibilityLabel(label)
+    }
+
+    private func installEditMenu() {
+        // The standard responder chain passes text and images to WebKit's paste handler.
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+        let menu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Messenger Menu")
+        appMenu.addItem(withTitle: "Quit Messenger Menu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        menu.addItem(appItem)
+        menu.addItem(editItem)
+        NSApp.mainMenu = menu
+    }
+
+    private func isMessages(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.host == messagesURL.host else { return false }
+        return url.path == "/messages" || url.path.hasPrefix("/messages/")
+    }
+
+    @objc private func menuClicked(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            let menu = NSMenu()
+            let reload = menu.addItem(withTitle: "Reload Messages", action: #selector(reloadMessages), keyEquivalent: "")
+            reload.target = self
+            menu.addItem(withTitle: "Quit Messenger Menu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            NSMenu.popUpContextMenu(menu, with: event, for: sender)
+        } else {
+            togglePopover(relativeTo: sender)
+        }
+    }
+
+    @objc private func reloadMessages() {
+        webView.load(URLRequest(url: messagesURL))
+    }
+
+    private func togglePopover(relativeTo button: NSStatusBarButton) {
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+
+        let screen = button.window?.screen?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
+        popover.contentSize = CGSize(width: min(940, screen.width - 24), height: min(680, screen.height - 24))
+        NSApp.activate()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor action: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard action.targetFrame?.isMainFrame != false, let url = action.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let leavesMessages = isMessages(webView.url) && !isMessages(url) && action.navigationType == .linkActivated
+        if !leavesMessages, url.scheme == "https", let host = url.host,
+           host == "facebook.com" || host.hasSuffix(".facebook.com") {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+            if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for action: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if action.targetFrame == nil {
+            webView.load(action.request)
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard loginCheck else { return }
+        Task { @MainActor in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .seconds(1))
+                let result = try? await webView.evaluateJavaScript(
+                    "location.hostname === 'www.facebook.com' && document.querySelector('input[type=password]') !== null"
+                )
+                if result as? Bool == true {
+                    logger.notice("Facebook sign-in form loaded.")
+                    return
+                }
+            }
+            logger.notice("Page loaded without a Facebook sign-in form.")
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let failure = error as NSError
+        if loginCheck, failure.code != NSURLErrorCancelled {
+            logger.error("Navigation error \(failure.domain, privacy: .public) (\(failure.code, privacy: .public)).")
+        }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+
+    private static let messagesLayout = #"""
+        if (location.origin === 'https://www.facebook.com' && /^\/messages(?:\/|$)/.test(location.pathname)) {
+            const style = document.createElement('style');
+            style.id = 'messenger-menu-layout';
+            style.textContent = `
+                html { --header-height: 0px !important; }
+                [role="banner"], [role="navigation"][aria-label="Facebook" i] {
+                    display: none !important;
+                }
+            `;
+            document.head.append(style);
+        }
+        """#
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = MessengerMenu()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+}
