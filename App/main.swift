@@ -12,7 +12,6 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
     private let unreadDot = UnreadDot()
-    private let messagesWorld = WKContentWorld.world(name: "Messenger Menu")
     private lazy var webView = makeWebView()
     private lazy var reloadButton: NSButton = {
         let button = NSButton(title: "Reload Messages", target: self, action: #selector(reloadMessages))
@@ -40,11 +39,24 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
 
         let content = NSViewController()
         let panel = NSView(frame: webView.frame)
-        webView.autoresizingMask = [.width, .height]
+        let refresh = NSButton(title: "Refresh", target: self, action: #selector(reloadMessages))
+        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        refresh.imagePosition = .imageLeading
+        refresh.bezelStyle = .accessoryBarAction
+        refresh.toolTip = "Refresh the current conversation"
+        refresh.translatesAutoresizingMaskIntoConstraints = false
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(refresh)
         panel.addSubview(webView)
         reloadButton.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(reloadButton)
         NSLayoutConstraint.activate([
+            refresh.topAnchor.constraint(equalTo: panel.topAnchor, constant: 5),
+            refresh.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -10),
+            webView.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 5),
+            webView.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
             reloadButton.centerXAnchor.constraint(equalTo: panel.centerXAnchor),
             reloadButton.centerYAnchor.constraint(equalTo: panel.centerYAnchor)
         ])
@@ -68,8 +80,7 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.messagesLayout,
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true,
-            in: messagesWorld
+            forMainFrameOnly: true
         ))
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 940, height: 680), configuration: configuration)
         view.navigationDelegate = self
@@ -145,7 +156,13 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
         webView.isHidden = false
         webContentAvailable = false
         updateUnreadDot()
-        webView.load(URLRequest(url: messagesURL))
+        if let currentURL = webView.url, isMessages(currentURL) {
+            if webView.reloadFromOrigin() == nil {
+                webView.load(URLRequest(url: currentURL))
+            }
+        } else {
+            webView.load(URLRequest(url: messagesURL))
+        }
     }
 
     private func togglePopover(relativeTo button: NSStatusBarButton) {
@@ -158,9 +175,6 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
         popover.contentSize = CGSize(width: min(940, screen.width - 24), height: min(680, screen.height - 24))
         NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        if webContentAvailable, !webView.isLoading, reloadButton.isHidden, isMessages(webView.url) {
-            webView.evaluateJavaScript("globalThis.refreshMessenger?.()", in: nil, in: messagesWorld, completionHandler: nil)
-        }
     }
 
     func webView(
@@ -259,39 +273,6 @@ final class MessengerMenu: NSObject, NSApplicationDelegate, WKNavigationDelegate
             `;
             document.head.append(style);
 
-            // shortcut: any file handoff keeps the page intact until a deliberate reload.
-            // The site doesn't expose a stable signal that an attachment has finished sending.
-            let fileMayBePending = false;
-            document.addEventListener('paste', event => {
-                if (event.clipboardData?.files?.length ||
-                    Array.from(event.clipboardData?.items ?? []).some(item => item.kind === 'file')) {
-                    fileMayBePending = true;
-                }
-            }, true);
-            document.addEventListener('drop', event => {
-                if (event.dataTransfer?.files.length) fileMayBePending = true;
-            }, true);
-            document.addEventListener('change', event => {
-                if (event.target.matches?.('input[type="file"]') && event.target.files.length) fileMayBePending = true;
-            }, true);
-
-            globalThis.refreshMessenger = () => {
-                const main = document.querySelector('[role="main"]');
-                if (fileMayBePending || !main || main.closest('[aria-hidden="true"]') ||
-                    document.querySelector('[role="dialog"][aria-modal="true"]')) return;
-
-                const editors = Array.from(main.querySelectorAll('[contenteditable="true"], textarea'));
-                const inbox = /^\/messages\/?$/.test(location.pathname);
-                if (!editors.length && !inbox) return;
-                if (editors.some(editor => (editor.value ?? editor.textContent).replace(/\u200b/g, '').trim())) return;
-
-                // Prevent a new draft from starting during the navigation.
-                const page = document.documentElement;
-                if (page.inert) return;
-                page.inert = true;
-                setTimeout(() => { page.inert = false; }, 2500);
-                location.reload();
-            };
         }
         """#
 }
